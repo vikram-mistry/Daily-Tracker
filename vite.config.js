@@ -20,6 +20,24 @@ export default defineConfig({
         background_color: '#000000',
         display: 'standalone',
         orientation: 'portrait',
+        start_url: '/Daily-Tracker/',
+        scope: '/Daily-Tracker/',
+        shortcuts: [
+          {
+            name: "Log Today's Milk",
+            short_name: 'Log Milk',
+            description: "Quickly open Trackit Pro to log today's milk delivery",
+            url: '/Daily-Tracker/?action=log-milk',
+            icons: [{ src: 'pwa-192x192.png', sizes: '192x192', type: 'image/png' }]
+          },
+          {
+            name: 'Check Gas Status',
+            short_name: 'Gas Status',
+            description: 'Open gas cylinder status and history',
+            url: '/Daily-Tracker/?action=gas',
+            icons: [{ src: 'pwa-192x192.png', sizes: '192x192', type: 'image/png' }]
+          }
+        ],
         icons: [
           {
             src: 'pwa-192x192.png',

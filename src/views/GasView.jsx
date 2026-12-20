@@ -1,8 +1,11 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Flame, Plus, Trash2, Edit3, X } from 'lucide-react';
+import { Flame, Plus, Trash2, Edit3, X, AlertTriangle } from 'lucide-react';
 import { db } from '../db';
 import { GlassCard, SwipeableItem, BottomSheet, StickyHeader } from '../components/UI';
+import { toLocalDateStr, parseLocalDate, formatMediumDate, formatShortDate } from '../utils/date';
+import { showToast } from '../utils/toast';
+import { triggerHaptic } from '../utils/haptics';
 
 function GasView({ filterDate, setFilterDate, settings }) {
   const [entries, setEntries] = useState([]);
@@ -13,7 +16,7 @@ function GasView({ filterDate, setFilterDate, settings }) {
   const [deleteConfirmId, setDeleteConfirmId] = useState(null);
 
   const [formData, setFormData] = useState({ 
-    installDate: new Date().toISOString().split('T')[0], 
+    installDate: toLocalDateStr(), 
     uninstallDate: '',
     amount: '',
     weight: settings.gasWeight,
@@ -22,8 +25,8 @@ function GasView({ filterDate, setFilterDate, settings }) {
 
   const loadEntries = useCallback(async () => {
     const all = await db.getAll('gas');
-    // Sort descending by install date
-    setEntries(all.sort((a, b) => new Date(b.installDate) - new Date(a.installDate)));
+    // Sort descending by install date using local date parsing
+    setEntries((all || []).sort((a, b) => (b.installDate || '').localeCompare(a.installDate || '')));
   }, []);
 
   useEffect(() => { loadEntries(); }, [loadEntries]);
@@ -35,13 +38,94 @@ function GasView({ filterDate, setFilterDate, settings }) {
     return () => window.removeEventListener('db-synced', handleSync);
   }, [loadEntries]);
 
-  // Utility to calculate days used correctly handling cross-month logic.
-  const calculateDays = (start, end) => {
+  // Utility to calculate days used safely using local dates.
+  // Returns 0 when an active cylinder was installed today.
+  const calculateElapsedDays = (start, end) => {
     if (!start) return 0;
-    const startDate = new Date(start);
-    const endDate = end ? new Date(end) : new Date(); // If no end date, use today
-    const diffTime = Math.abs(endDate - startDate);
-    return Math.ceil(diffTime / (1000 * 60 * 60 * 24)); 
+    const startDate = parseLocalDate(start);
+    const today = parseLocalDate(toLocalDateStr());
+    const endDate = end ? parseLocalDate(end) : today;
+    if (!startDate || !endDate) return 0;
+    const diffDays = Math.round((endDate - startDate) / (1000 * 60 * 60 * 24));
+    if (diffDays <= 0) return end ? 1 : 0;
+    return diffDays;
+  };
+
+  // Average lifespan, average cost/day (completed cylinders only), and active prediction
+  const gasInsights = useMemo(() => {
+    const completed = entries.filter((e) => e.installDate && e.uninstallDate);
+    let avgLifespan = 45;
+    let avgCostPerDay = null;
+    if (completed.length > 0) {
+      const totalDays = completed.reduce((sum, e) => sum + Math.max(1, calculateElapsedDays(e.installDate, e.uninstallDate)), 0);
+      avgLifespan = Math.max(1, Math.round(totalDays / completed.length));
+      const priced = completed.filter((e) => Number(e.amount) > 0);
+      if (priced.length > 0) {
+        const pricedDays = priced.reduce((sum, e) => sum + Math.max(1, calculateElapsedDays(e.installDate, e.uninstallDate)), 0);
+        const pricedTotal = priced.reduce((sum, e) => sum + Number(e.amount), 0);
+        if (pricedDays > 0) avgCostPerDay = pricedTotal / pricedDays;
+      }
+    }
+
+    const active = entries.find((e) => e.installDate && !e.uninstallDate);
+    if (active) {
+      const start = parseLocalDate(active.installDate);
+      const today = parseLocalDate(toLocalDateStr());
+      const daysActive = start && today ? Math.max(0, Math.round((today - start) / (1000 * 60 * 60 * 24))) : 0;
+      const remainingDays = Math.max(0, avgLifespan - daysActive);
+      const estEmptyDate = start ? new Date(start.getTime() + avgLifespan * 24 * 60 * 60 * 1000) : null;
+      return {
+        avgLifespan,
+        avgCostPerDay,
+        hasCompleted: completed.length > 0,
+        hasActive: true,
+        daysActive,
+        remainingDays,
+        estEmptyDateStr: estEmptyDate ? formatShortDate(toLocalDateStr(estEmptyDate)) : '',
+        isLowGas: remainingDays <= 5,
+      };
+    }
+
+    return {
+      avgLifespan,
+      avgCostPerDay,
+      hasCompleted: completed.length > 0,
+      hasActive: false,
+      daysActive: 0,
+      isLowGas: false,
+    };
+  }, [entries]);
+
+  // Compute accurate per-cylinder cost metrics.
+  // - Completed cylinder: actual cost/day = amount / actualDaysUsed
+  // - Active cylinder: estimated cost/day = amount / max(avgLifespan, daysElapsed)
+  //   (Never divides a full cylinder price by 1 day on day 0!)
+  const getCylinderMetrics = (entry) => {
+    const isActive = !entry.uninstallDate;
+    const elapsedDays = calculateElapsedDays(entry.installDate, entry.uninstallDate);
+    const amountNum = Number(entry.amount);
+    const weightNum = Number(entry.weight);
+    const costPerKg = amountNum > 0 && weightNum > 0 ? amountNum / weightNum : null;
+
+    let costPerDay = null;
+    let isEstimated = false;
+    if (amountNum > 0) {
+      if (isActive) {
+        const expectedSpan = Math.max(gasInsights.avgLifespan || 45, elapsedDays);
+        costPerDay = amountNum / expectedSpan;
+        isEstimated = true;
+      } else {
+        costPerDay = amountNum / Math.max(1, elapsedDays);
+      }
+    }
+
+    const durationLabel = isActive
+      ? elapsedDays === 0
+        ? 'Installed today'
+        : `${elapsedDays} ${elapsedDays === 1 ? 'day' : 'days'} active`
+      : `${Math.max(1, elapsedDays)} ${Math.max(1, elapsedDays) === 1 ? 'day' : 'days'}`;
+
+    return { isActive, elapsedDays, costPerDay, costPerKg, isEstimated, durationLabel };
   };
 
   // Filter stats for the selected month/year
@@ -51,22 +135,26 @@ function GasView({ filterDate, setFilterDate, settings }) {
     let cylindersUsed = 0, totalSpend = 0, activeDaysThisMonth = 0;
 
     entries.forEach(entry => {
-      const install = new Date(entry.installDate);
-      const uninstall = entry.uninstallDate ? new Date(entry.uninstallDate) : new Date();
+      const install = parseLocalDate(entry.installDate);
+      if (!install) return;
+      const uninstall = entry.uninstallDate ? parseLocalDate(entry.uninstallDate) : parseLocalDate(toLocalDateStr());
+      if (!uninstall) return;
 
       const startOfMonth = new Date(year, month, 1);
       const endOfMonth = new Date(year, month + 1, 0);
 
-      if (install <= endOfMonth && uninstall >= startOfMonth) {
+      if (install <= endOfMonth && uninstall >= startOfMonth && uninstall >= install) {
         const overlapStart = install > startOfMonth ? install : startOfMonth;
         const overlapEnd = uninstall < endOfMonth ? uninstall : endOfMonth;
         
-        const daysInMonth = Math.ceil((overlapEnd - overlapStart) / (1000 * 60 * 60 * 24)) + 1;
-        activeDaysThisMonth += daysInMonth;
+        if (overlapEnd >= overlapStart) {
+          const daysInMonth = Math.round((overlapEnd - overlapStart) / (1000 * 60 * 60 * 24)) + 1;
+          activeDaysThisMonth += Math.max(0, daysInMonth);
+        }
 
         if (install.getMonth() === month && install.getFullYear() === year) {
           cylindersUsed++;
-          totalSpend += Number(entry.amount);
+          totalSpend += Number(entry.amount || 0);
         }
       }
     });
@@ -75,18 +163,31 @@ function GasView({ filterDate, setFilterDate, settings }) {
   }, [entries, filterDate]);
 
   const handleSave = async () => {
+    if (!formData.installDate) {
+      showToast('Please select an install date.', 'warning');
+      return;
+    }
+    if (formData.uninstallDate && formData.uninstallDate < formData.installDate) {
+      showToast('End date cannot be before install date.', 'warning');
+      return;
+    }
     const item = {
       id: editingEntry?.id || Date.now().toString(),
-      ...formData
+      ...formData,
+      updatedAt: Date.now(),
     };
     await db.put('gas', item);
+    triggerHaptic(12);
     setIsModalOpen(false);
+    showToast(editingEntry ? 'Cylinder updated.' : 'Cylinder saved.', 'success');
     loadEntries();
   };
 
   const handleDelete = async (id) => {
     await db.delete('gas', id);
+    triggerHaptic(10);
     setIsModalOpen(false);
+    showToast('Cylinder record deleted.', 'info');
     loadEntries();
   };
 
@@ -99,7 +200,7 @@ function GasView({ filterDate, setFilterDate, settings }) {
   const openAdd = () => {
     setEditingEntry(null);
     setFormData({ 
-      installDate: new Date().toISOString().split('T')[0], 
+      installDate: toLocalDateStr(), 
       uninstallDate: '', 
       amount: '', 
       weight: settings.gasWeight, 
@@ -111,6 +212,29 @@ function GasView({ filterDate, setFilterDate, settings }) {
   return (
     <div>
       <StickyHeader title="Gas Tracker" date={filterDate} setDate={setFilterDate} />
+
+      {/* Low Gas Alert Banner */}
+      {gasInsights.isLowGas && (
+        <div
+          className="mb-4 px-3.5 py-3 rounded-xl flex items-center gap-2.5"
+          style={{
+            background: 'var(--orange-light)',
+            border: '0.5px solid rgba(255, 149, 0, 0.35)',
+          }}
+        >
+          <AlertTriangle size={18} style={{ color: 'var(--orange)', flexShrink: 0 }} />
+          <div className="min-w-0">
+            <p className="text-[13px] font-semibold leading-tight" style={{ color: 'var(--orange)' }}>
+              {gasInsights.remainingDays === 0
+                ? 'Active cylinder may be empty soon'
+                : `Low Gas — ~${gasInsights.remainingDays} ${gasInsights.remainingDays === 1 ? 'day' : 'days'} left`}
+            </p>
+            <p className="text-[11px] mt-0.5" style={{ color: 'var(--label-secondary)' }}>
+              Est. empty: {gasInsights.estEmptyDateStr} (based on {gasInsights.avgLifespan}d avg)
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Summary Card */}
       <GlassCard className="p-4 mb-4">
@@ -133,6 +257,17 @@ function GasView({ filterDate, setFilterDate, settings }) {
             <Flame size={20} style={{ color: 'var(--orange)' }} />
           </div>
         </div>
+        {gasInsights.hasCompleted && (
+          <div
+            className="mt-3 pt-2.5 flex items-center justify-between text-[11px]"
+            style={{ borderTop: '0.5px solid var(--separator)', color: 'var(--label-secondary)' }}
+          >
+            <span>Avg Lifespan: <strong style={{ color: 'var(--label-primary)' }}>{gasInsights.avgLifespan} days</strong></span>
+            {gasInsights.avgCostPerDay != null && (
+              <span>Avg Cost: <strong style={{ color: 'var(--orange)' }}>{settings.currency}{gasInsights.avgCostPerDay.toFixed(2)}/day</strong></span>
+            )}
+          </div>
+        )}
       </GlassCard>
 
       {/* Header and Add button */}
@@ -157,8 +292,7 @@ function GasView({ filterDate, setFilterDate, settings }) {
           </p>
         )}
         {entries.map((entry, idx) => {
-          const daysUsed = calculateDays(entry.installDate, entry.uninstallDate);
-          const isActive = !entry.uninstallDate;
+          const { isActive, costPerDay, isEstimated, durationLabel } = getCylinderMetrics(entry);
           return (
             <SwipeableItem key={entry.id} onDelete={() => setDeleteConfirmId(entry.id)} onEdit={() => openEdit(entry)}>
               <div 
@@ -190,11 +324,11 @@ function GasView({ filterDate, setFilterDate, settings }) {
                       )}
                     </div>
                     <p className="text-[12px] mt-0.5" style={{ color: 'var(--label-secondary)' }}>
-                      Installed: {new Date(entry.installDate).toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' })}
+                      Installed: {formatMediumDate(entry.installDate)}
                     </p>
                     {entry.uninstallDate && (
                       <p className="text-[11px]" style={{ color: 'var(--label-tertiary)' }}>
-                        Ended: {new Date(entry.uninstallDate).toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' })}
+                        Ended: {formatMediumDate(entry.uninstallDate)}
                       </p>
                     )}
                   </div>
@@ -204,8 +338,13 @@ function GasView({ filterDate, setFilterDate, settings }) {
                     {settings.currency}{entry.amount}
                   </p>
                   <p className="text-[12px] font-medium mt-0.5 tabular-nums" style={{ color: isActive ? 'var(--orange)' : 'var(--label-secondary)' }}>
-                    {daysUsed} Days
+                    {durationLabel}
                   </p>
+                  {costPerDay != null && (
+                    <p className="text-[11px] tabular-nums" style={{ color: 'var(--label-tertiary)' }}>
+                      {isEstimated ? 'Est. ' : ''}{settings.currency}{costPerDay.toFixed(2)}/day
+                    </p>
+                  )}
                 </div>
               </div>
             </SwipeableItem>
@@ -316,52 +455,90 @@ function GasView({ filterDate, setFilterDate, settings }) {
         title="Cylinder Details" 
         isCentered={true}
       >
-        {viewingEntry && (
-          <div className="space-y-3 text-[15px]">
-            <div className="flex justify-between py-2.5" style={{ borderBottom: '0.5px solid var(--separator)' }}>
-              <span style={{ color: 'var(--label-secondary)' }}>Install Date</span>
-              <span className="font-medium" style={{ color: 'var(--label-primary)' }}>
-                {new Date(viewingEntry.installDate).toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' })}
-              </span>
-            </div>
-            <div className="flex justify-between py-2.5" style={{ borderBottom: '0.5px solid var(--separator)' }}>
-              <span style={{ color: 'var(--label-secondary)' }}>End Date</span>
-              <span className="font-medium" style={{ color: 'var(--label-primary)' }}>
-                {viewingEntry.uninstallDate ? new Date(viewingEntry.uninstallDate).toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Active'}
-              </span>
-            </div>
-            <div className="flex justify-between py-2.5" style={{ borderBottom: '0.5px solid var(--separator)' }}>
-              <span style={{ color: 'var(--label-secondary)' }}>Amount</span>
-              <span className="font-bold tabular-nums" style={{ color: 'var(--label-primary)' }}>
-                {settings.currency}{viewingEntry.amount}
-              </span>
-            </div>
-            <div className="flex justify-between py-2.5" style={{ borderBottom: '0.5px solid var(--separator)' }}>
-              <span style={{ color: 'var(--label-secondary)' }}>Weight</span>
-              <span className="font-medium" style={{ color: 'var(--label-primary)' }}>
-                {viewingEntry.weight} kg
-              </span>
-            </div>
-            {viewingEntry.notes && (
-              <div className="pt-1">
-                <span className="text-[13px] block mb-1" style={{ color: 'var(--label-secondary)' }}>Notes</span>
-                <p className="p-3 rounded-xl text-[14px]" style={{ background: 'var(--input-bg)', color: 'var(--label-primary)' }}>
-                  {viewingEntry.notes}
-                </p>
+        {viewingEntry && (() => {
+          const { costPerDay, costPerKg, isEstimated, durationLabel } = getCylinderMetrics(viewingEntry);
+          return (
+            <div className="space-y-3 text-[15px]">
+              <div className="flex justify-between py-2.5" style={{ borderBottom: '0.5px solid var(--separator)' }}>
+                <span style={{ color: 'var(--label-secondary)' }}>Install Date</span>
+                <span className="font-medium" style={{ color: 'var(--label-primary)' }}>
+                  {formatMediumDate(viewingEntry.installDate)}
+                </span>
               </div>
-            )}
-            
-            <div className="pt-3">
-              <button 
-                onClick={() => setIsViewModalOpen(false)} 
-                className="w-full font-semibold py-3 rounded-xl text-[15px]" 
-                style={{ background: 'var(--fill-tertiary)', color: 'var(--label-primary)' }}
-              >
-                Done
-              </button>
+              <div className="flex justify-between py-2.5" style={{ borderBottom: '0.5px solid var(--separator)' }}>
+                <span style={{ color: 'var(--label-secondary)' }}>End Date</span>
+                <span className="font-medium" style={{ color: 'var(--label-primary)' }}>
+                  {viewingEntry.uninstallDate ? formatMediumDate(viewingEntry.uninstallDate) : 'Active'}
+                </span>
+              </div>
+              <div className="flex justify-between py-2.5" style={{ borderBottom: '0.5px solid var(--separator)' }}>
+                <span style={{ color: 'var(--label-secondary)' }}>Duration</span>
+                <span className="font-medium tabular-nums" style={{ color: 'var(--label-primary)' }}>
+                  {durationLabel}
+                </span>
+              </div>
+              <div className="flex justify-between py-2.5" style={{ borderBottom: '0.5px solid var(--separator)' }}>
+                <span style={{ color: 'var(--label-secondary)' }}>Amount</span>
+                <span className="font-bold tabular-nums" style={{ color: 'var(--label-primary)' }}>
+                  {settings.currency}{viewingEntry.amount}
+                </span>
+              </div>
+              <div className="flex justify-between py-2.5" style={{ borderBottom: '0.5px solid var(--separator)' }}>
+                <span style={{ color: 'var(--label-secondary)' }}>Weight</span>
+                <span className="font-medium" style={{ color: 'var(--label-primary)' }}>
+                  {viewingEntry.weight} kg
+                </span>
+              </div>
+              {(costPerDay != null || costPerKg != null) && (
+                <div className="grid grid-cols-2 gap-2.5 pt-1">
+                  {costPerDay != null && (
+                    <div className="p-2.5 rounded-xl text-center" style={{ background: 'var(--orange-light)' }}>
+                      <p className="text-[10px] uppercase font-semibold tracking-wider" style={{ color: 'var(--orange)' }}>
+                        {isEstimated ? 'Est. Cost / Day' : 'Cost / Day'}
+                      </p>
+                      <p className="text-[15px] font-bold tabular-nums mt-0.5" style={{ color: 'var(--label-primary)' }}>
+                        {settings.currency}{costPerDay.toFixed(2)}
+                      </p>
+                      {isEstimated && (
+                        <p className="text-[10px] mt-0.5" style={{ color: 'var(--label-secondary)' }}>
+                          Based on {gasInsights.avgLifespan}d avg
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  {costPerKg != null && (
+                    <div className="p-2.5 rounded-xl text-center" style={{ background: 'var(--fill-quaternary)' }}>
+                      <p className="text-[10px] uppercase font-semibold tracking-wider" style={{ color: 'var(--label-secondary)' }}>
+                        Cost / KG
+                      </p>
+                      <p className="text-[15px] font-bold tabular-nums mt-0.5" style={{ color: 'var(--label-primary)' }}>
+                        {settings.currency}{costPerKg.toFixed(2)}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+              {viewingEntry.notes && (
+                <div className="pt-1">
+                  <span className="text-[13px] block mb-1" style={{ color: 'var(--label-secondary)' }}>Notes</span>
+                  <p className="p-3 rounded-xl text-[14px]" style={{ background: 'var(--input-bg)', color: 'var(--label-primary)' }}>
+                    {viewingEntry.notes}
+                  </p>
+                </div>
+              )}
+              
+              <div className="pt-3">
+                <button 
+                  onClick={() => setIsViewModalOpen(false)} 
+                  className="w-full font-semibold py-3 rounded-xl text-[15px]" 
+                  style={{ background: 'var(--fill-tertiary)', color: 'var(--label-primary)' }}
+                >
+                  Done
+                </button>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </BottomSheet>
 
       {/* Delete Confirmation Modal */}

@@ -1,18 +1,30 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
-  Milk, Flame, Settings, Home, LogIn, LogOut, RefreshCw, User,
+  Milk, Flame, Settings, Home, LogIn, LogOut, RefreshCw, User, WifiOff, CheckCircle2, AlertCircle,
 } from 'lucide-react';
-import { db, DEFAULT_SETTINGS } from './db';
-import { BottomSheet } from './components/UI';
+import { db, DEFAULT_SETTINGS, getLastSyncedAt } from './db';
+import { BottomSheet, ToastContainer } from './components/UI';
 import HomeView from './views/HomeView';
 import MilkView from './views/MilkView';
 import GasView from './views/GasView';
 import SettingsView from './views/SettingsView';
 import { auth, provider, signInWithPopup, signOut, updateProfile } from './firebase';
+import { showToast } from './utils/toast';
+import { formatRelativeTime } from './utils/date';
+import { triggerHaptic } from './utils/haptics';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('home');
+  const [activeTab, setActiveTab] = useState(() => {
+    try {
+      const action = new URLSearchParams(window.location.search).get('action');
+      if (action === 'log-milk') return 'milk';
+      if (action === 'gas') return 'gas';
+    } catch {
+      // Ignore malformed URLs
+    }
+    return 'home';
+  });
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [isReady, setIsReady] = useState(false);
 
@@ -20,9 +32,32 @@ export default function App() {
   const [user, setUser] = useState(auth.currentUser);
   const [syncing, setSyncing] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [syncState, setSyncState] = useState(() => ({
+    status: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'idle',
+    lastSyncedAt: getLastSyncedAt(),
+    error: null,
+  }));
 
   // Global Month/Year filter
   const [filterDate, setFilterDate] = useState(new Date());
+
+  // Pull-to-refresh state
+  const scrollRef = useRef(null);
+  const pullStartYRef = useRef(null);
+  const [pullDistance, setPullDistance] = useState(0);
+  const [isPullRefreshing, setIsPullRefreshing] = useState(false);
+
+  // Clean up PWA quick-shortcut query params after initial tab selection
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('action')) {
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+    } catch {
+      // Ignore malformed URLs
+    }
+  }, []);
 
   useEffect(() => {
     const unsubscribe = auth.onAuthStateChanged(async (u) => {
@@ -57,10 +92,42 @@ export default function App() {
     };
     window.addEventListener('db-synced', handleDbSynced);
 
+    const handleSyncStatus = (e) => {
+      if (e.detail) {
+        setSyncState((prev) => ({
+          ...prev,
+          status: e.detail.status || prev.status,
+          lastSyncedAt: e.detail.lastSyncedAt ?? prev.lastSyncedAt,
+          error: e.detail.error || null,
+        }));
+      }
+    };
+    const handleOnline = async () => {
+      setSyncState((prev) => ({ ...prev, status: 'idle', error: null }));
+      if (auth.currentUser) {
+        try {
+          await db.syncUpAndDown();
+          showToast('Back online — synced!', 'success');
+        } catch {
+          // Handled via sync-status event
+        }
+      }
+    };
+    const handleOffline = () => {
+      setSyncState((prev) => ({ ...prev, status: 'offline' }));
+      showToast('You are offline. Changes save locally.', 'warning');
+    };
+    window.addEventListener('sync-status', handleSyncStatus);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
     return () => {
       unsubscribe();
       window.removeEventListener('open-profile', handleOpenProfile);
       window.removeEventListener('db-synced', handleDbSynced);
+      window.removeEventListener('sync-status', handleSyncStatus);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
     };
   }, []);
 
@@ -70,10 +137,10 @@ export default function App() {
       await db.syncUpAndDown();
       const fresh = await db.get('settings', 'main');
       if (fresh) setSettings(fresh);
-      alert('Logged in successfully! Syncing your data...');
+      showToast('Signed in and synced!', 'success');
       setIsProfileOpen(false);
     } catch (e) {
-      alert('Login failed: ' + e.message);
+      showToast('Login failed: ' + e.message, 'error', 4000);
     }
   };
 
@@ -82,23 +149,35 @@ export default function App() {
       try {
         await signOut(auth);
         setUser(null);
-        alert('Logged out successfully.');
+        showToast('Signed out. Offline data kept safe.', 'info');
         setIsProfileOpen(false);
       } catch (e) {
-        alert('Sign out failed.');
+        showToast('Sign out failed.', 'error');
       }
     }
   };
 
   const handleSync = async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      showToast('No internet connection. Changes stay saved locally.', 'warning');
+      return;
+    }
     setSyncing(true);
     try {
-      await db.syncUpAndDown();
+      const result = await db.syncUpAndDown();
       const fresh = await db.get('settings', 'main');
       if (fresh) setSettings(fresh);
-      alert('Sync Complete!');
+      if (result && result.ok === false) {
+        if (result.offline) {
+          showToast('No internet connection. Changes stay saved locally.', 'warning');
+        } else {
+          showToast('Sync completed with errors.', 'error', 4000);
+        }
+      } else {
+        showToast('Data synced!', 'success');
+      }
     } catch (e) {
-      alert('Sync failed: ' + e.message);
+      showToast('Sync failed: ' + e.message, 'error', 4000);
     } finally {
       setSyncing(false);
     }
@@ -111,6 +190,8 @@ export default function App() {
         const stored = await db.get('settings', 'main');
         if (stored) setSettings(stored);
         else await db.put('settings', DEFAULT_SETTINGS);
+        // Create rolling monthly local snapshot silently (IndexedDB only)
+        db.maybeCreateMonthlySnapshot();
       } catch (err) {
         console.error('Failed to load DB', err);
       } finally {
@@ -131,6 +212,62 @@ export default function App() {
   useEffect(() => {
     document.body.setAttribute('data-theme', settings.theme);
   }, [settings.theme]);
+
+  const handleTouchStart = (e) => {
+    if (activeTab !== 'home' && activeTab !== 'settings') return;
+    if (!scrollRef.current || scrollRef.current.scrollTop > 0) return;
+    if (e.touches && e.touches.length === 1) {
+      pullStartYRef.current = e.touches[0].clientY;
+    }
+  };
+
+  const handleTouchMove = (e) => {
+    if (pullStartYRef.current == null || isPullRefreshing) return;
+    if (!scrollRef.current || scrollRef.current.scrollTop > 0) {
+      pullStartYRef.current = null;
+      setPullDistance(0);
+      return;
+    }
+    const delta = e.touches[0].clientY - pullStartYRef.current;
+    if (delta > 0) {
+      setPullDistance(Math.min(84, delta * 0.5));
+    } else {
+      setPullDistance(0);
+    }
+  };
+
+  const handleTouchEnd = async () => {
+    if (pullStartYRef.current == null) return;
+    pullStartYRef.current = null;
+    if (pullDistance >= 52 && !isPullRefreshing) {
+      triggerHaptic(10);
+      setIsPullRefreshing(true);
+      setPullDistance(48);
+      try {
+        if (!auth.currentUser) {
+          showToast('Sign in to sync with cloud.', 'info');
+        } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          showToast('Offline — changes stay saved locally.', 'warning');
+        } else {
+          const result = await db.syncUpAndDown();
+          const fresh = await db.get('settings', 'main');
+          if (fresh) setSettings(fresh);
+          if (result && result.ok === false) {
+            showToast('Sync completed with errors.', 'error');
+          } else {
+            showToast('Synced with cloud!', 'success');
+          }
+        }
+      } catch {
+        showToast('Sync failed.', 'error');
+      } finally {
+        setIsPullRefreshing(false);
+        setPullDistance(0);
+      }
+    } else {
+      setPullDistance(0);
+    }
+  };
 
   /* ── Loading ─────────────────────────── */
   if (!isReady)
@@ -165,7 +302,36 @@ export default function App() {
         style={{ background: 'var(--bg)' }}
       >
         {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto pb-20 scroll-smooth">
+        <div
+          ref={scrollRef}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchEnd}
+          className="flex-1 overflow-y-auto pb-20 scroll-smooth relative"
+        >
+          {(pullDistance > 6 || isPullRefreshing) && (
+            <div
+              className="pointer-events-none flex items-center justify-center overflow-hidden transition-all"
+              style={{
+                height: isPullRefreshing ? 44 : Math.max(0, pullDistance * 0.7),
+                opacity: isPullRefreshing ? 1 : Math.min(1, pullDistance / 48),
+              }}
+            >
+              <div
+                className="flex items-center gap-2 px-3 py-1 rounded-full text-[11px] font-medium"
+                style={{ background: 'var(--fill-tertiary)', color: 'var(--label-secondary)' }}
+              >
+                <RefreshCw
+                  size={12}
+                  className={isPullRefreshing ? 'animate-spin' : ''}
+                  style={{ color: 'var(--accent)' }}
+                />
+                {isPullRefreshing ? 'Syncing…' : pullDistance >= 52 ? 'Release to sync' : 'Pull to sync'}
+              </div>
+            </div>
+          )}
+
           <AnimatePresence mode="wait">
             <motion.div
               key={activeTab}
@@ -176,10 +342,20 @@ export default function App() {
               className="px-4 pb-4"
             >
               {activeTab === 'home' && (
-                <HomeView filterDate={filterDate} setFilterDate={setFilterDate} settings={settings} />
+                <HomeView
+                  filterDate={filterDate}
+                  setFilterDate={setFilterDate}
+                  settings={settings}
+                  onNavigateTab={setActiveTab}
+                />
               )}
               {activeTab === 'milk' && (
-                <MilkView filterDate={filterDate} setFilterDate={setFilterDate} settings={settings} />
+                <MilkView
+                  filterDate={filterDate}
+                  setFilterDate={setFilterDate}
+                  settings={settings}
+                  updateSettings={updateSettings}
+                />
               )}
               {activeTab === 'gas' && (
                 <GasView filterDate={filterDate} setFilterDate={setFilterDate} settings={settings} />
@@ -247,6 +423,34 @@ export default function App() {
                 </div>
               </div>
 
+              <div
+                className="flex items-center justify-between px-3.5 py-2.5 rounded-xl text-[12px]"
+                style={{ background: 'var(--fill-quaternary)' }}
+              >
+                <span className="flex items-center gap-1.5 font-medium" style={{
+                  color: syncState.status === 'offline'
+                    ? 'var(--orange)'
+                    : syncState.status === 'error'
+                      ? 'var(--red)'
+                      : syncState.status === 'syncing'
+                        ? 'var(--accent)'
+                        : 'var(--green)',
+                }}>
+                  {syncState.status === 'offline' ? (
+                    <><WifiOff size={13} /> Offline</>
+                  ) : syncState.status === 'error' ? (
+                    <><AlertCircle size={13} /> Sync issue</>
+                  ) : syncState.status === 'syncing' ? (
+                    <><RefreshCw size={13} className="animate-spin" /> Syncing…</>
+                  ) : (
+                    <><CheckCircle2 size={13} /> Connected</>
+                  )}
+                </span>
+                <span style={{ color: 'var(--label-secondary)' }}>
+                  Last synced: {formatRelativeTime(syncState.lastSyncedAt)}
+                </span>
+              </div>
+
               <div className="space-y-2.5">
                 <button
                   onClick={handleSync}
@@ -294,6 +498,8 @@ export default function App() {
             </div>
           )}
         </BottomSheet>
+
+        <ToastContainer />
       </div>
     </div>
   );

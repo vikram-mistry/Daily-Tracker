@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ChevronLeft, ChevronRight, X, User, Edit3, Trash2 } from 'lucide-react';
+import { ChevronLeft, ChevronRight, X, User, Edit3, Trash2, CheckCircle2, AlertCircle, CloudOff, Info, RefreshCw } from 'lucide-react';
 import { auth } from '../firebase';
+import { getLastSyncedAt } from '../db';
 
 /* ── Card ───────────────────────────────── */
 const GlassCard = ({ children, className = '', onClick, style = {} }) => (
@@ -110,11 +111,40 @@ const BottomSheet = ({ isOpen, onClose, title, children, isCentered = false }) =
 /* ── iOS-style Navigation Bar ───────────── */
 const StickyHeader = ({ title, date, setDate, hideMonthFilter = false }) => {
   const [user, setUser] = useState(auth.currentUser);
+  const [syncState, setSyncState] = useState(() => ({
+    status: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'idle',
+    lastSyncedAt: getLastSyncedAt(),
+  }));
 
   useEffect(() => {
     const unsub = auth.onAuthStateChanged((u) => setUser(u));
-    return unsub;
+    const handleSyncStatus = (e) => {
+      if (e.detail) setSyncState((prev) => ({ ...prev, ...e.detail }));
+    };
+    const handleOnline = () => setSyncState((prev) => ({ ...prev, status: 'idle' }));
+    const handleOffline = () => setSyncState((prev) => ({ ...prev, status: 'offline' }));
+
+    window.addEventListener('sync-status', handleSyncStatus);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      unsub();
+      window.removeEventListener('sync-status', handleSyncStatus);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
   }, []);
+
+  const statusDotColor =
+    syncState.status === 'offline'
+      ? 'var(--orange)'
+      : syncState.status === 'error'
+        ? 'var(--red)'
+        : syncState.status === 'syncing'
+          ? 'var(--accent)'
+          : user
+            ? 'var(--green)'
+            : null;
 
   const shortMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const handlePrev = () => setDate(new Date(date.getFullYear(), date.getMonth() - 1, 1));
@@ -172,7 +202,7 @@ const StickyHeader = ({ title, date, setDate, hideMonthFilter = false }) => {
 
           <button
             onClick={() => window.dispatchEvent(new Event('open-profile'))}
-            className="w-9 h-9 -mr-1 flex items-center justify-center rounded-full"
+            className="w-9 h-9 -mr-1 flex items-center justify-center rounded-full relative"
             aria-label="Profile and Sync"
           >
             <div 
@@ -208,11 +238,107 @@ const StickyHeader = ({ title, date, setDate, hideMonthFilter = false }) => {
                 <User size={16} style={{ color: 'var(--label-tertiary)' }} />
               )}
             </div>
+            {syncState.status === 'syncing' ? (
+              <span
+                className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full flex items-center justify-center"
+                style={{ background: 'var(--accent)', border: '1.5px solid var(--bg)' }}
+              >
+                <RefreshCw size={8} className="animate-spin text-white" />
+              </span>
+            ) : statusDotColor ? (
+              <span
+                className="absolute bottom-0.5 right-0.5 w-2.5 h-2.5 rounded-full"
+                style={{
+                  background: statusDotColor,
+                  border: '1.5px solid var(--bg)',
+                }}
+              />
+            ) : null}
           </button>
         </div>
       </div>
+
+      {syncState.status === 'offline' && (
+        <div
+          className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium"
+          style={{ background: 'var(--orange-light)', color: 'var(--orange)' }}
+        >
+          <CloudOff size={12} />
+          Offline — changes saved on this device
+        </div>
+      )}
     </div>
   );
 };
 
-export { GlassCard, SwipeableItem, BottomSheet, StickyHeader };
+/* ── Toast Notifications ────────────────── */
+const ToastContainer = () => {
+  const [toasts, setToasts] = useState([]);
+
+  useEffect(() => {
+    const handleToast = (e) => {
+      const toast = e.detail;
+      if (!toast?.message) return;
+      setToasts((prev) => [...prev.slice(-2), toast]);
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== toast.id));
+      }, toast.duration || 3000);
+    };
+    window.addEventListener('app-toast', handleToast);
+    return () => window.removeEventListener('app-toast', handleToast);
+  }, []);
+
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
+    <div
+      className="fixed left-4 right-4 z-[100] max-w-md mx-auto pointer-events-none flex flex-col gap-2"
+      style={{ top: 'max(calc(env(safe-area-inset-top, 0px) + 12px), 16px)' }}
+    >
+      <AnimatePresence>
+        {toasts.map((toast) => {
+          const isSuccess = toast.type === 'success';
+          const isError = toast.type === 'error';
+          const isWarning = toast.type === 'warning';
+          const iconColor = isSuccess
+            ? 'var(--green)'
+            : isError
+              ? 'var(--red)'
+              : isWarning
+                ? 'var(--orange)'
+                : 'var(--accent)';
+          const Icon = isSuccess
+            ? CheckCircle2
+            : isError || isWarning
+              ? AlertCircle
+              : Info;
+
+          return (
+            <motion.div
+              key={toast.id}
+              initial={{ opacity: 0, y: -16, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -12, scale: 0.96 }}
+              transition={{ type: 'spring', damping: 24, stiffness: 320 }}
+              className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl shadow-lg"
+              style={{
+                background: 'var(--sheet-bg)',
+                border: '0.5px solid var(--sheet-border)',
+                color: 'var(--label-primary)',
+                backdropFilter: 'blur(20px)',
+                WebkitBackdropFilter: 'blur(20px)',
+              }}
+              onClick={() => setToasts((prev) => prev.filter((t) => t.id !== toast.id))}
+            >
+              <Icon size={17} style={{ color: iconColor, flexShrink: 0 }} />
+              <span className="text-[13px] font-medium leading-snug">{toast.message}</span>
+            </motion.div>
+          );
+        })}
+      </AnimatePresence>
+    </div>,
+    document.body
+  );
+};
+
+export { GlassCard, SwipeableItem, BottomSheet, StickyHeader, ToastContainer };

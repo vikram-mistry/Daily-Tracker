@@ -325,3 +325,32 @@ html, body {
   background: var(--fill-secondary);
   border-radius: 10px;
 }
+
+/* ==========================================
+   PRINTABLE MONTHLY BILL RECEIPT
+   ========================================== */
+@media print {
+  html, body, #root {
+    height: auto !important;
+    overflow: visible !important;
+    background: #FFFFFF !important;
+  }
+  #root {
+    display: none !important;
+  }
+  .printable-receipt-backdrop {
+    position: static !important;
+    background: #FFFFFF !important;
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+  .printable-receipt-card {
+    box-shadow: none !important;
+    max-width: 100% !important;
+    border-radius: 0 !important;
+    padding: 12px !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+}

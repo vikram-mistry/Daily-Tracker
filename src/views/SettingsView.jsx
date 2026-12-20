@@ -1,11 +1,14 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { 
   Plus, Calendar, Trash2, Edit3, Droplet, Download, Upload, Info, 
-  ChevronRight, CheckCircle2, ShieldAlert
+  ChevronRight, ChevronDown, CheckCircle2, ShieldAlert, History, RotateCcw
 } from 'lucide-react';
 import { db, getEffectiveMilkPrice, getEffectiveMilkQty, reconcileMilkPriceFromDate, reconcileMilkQtyFromDate } from '../db';
 import { GlassCard, BottomSheet, StickyHeader } from '../components/UI';
 import { auth, provider, signInWithPopup, signOut } from '../firebase';
+import { toLocalDateStr, formatMediumDate, formatMonthLabel, formatShortDate, formatRelativeTime } from '../utils/date';
+import { showToast } from '../utils/toast';
+import { triggerHaptic } from '../utils/haptics';
 
 // Static iOS grouped table row
 const SettingsRow = ({ label, children, isLast = false, isDestructive = false }) => (
@@ -26,9 +29,17 @@ const SettingsRow = ({ label, children, isLast = false, isDestructive = false })
 function SettingsView({ settings, updateSettings, db }) {
   const [user, setUser] = useState(auth.currentUser);
 
-  // Local draft states for general & gas inputs to prevent keyboard blur
+  // Local draft states for general, gas & report inputs to prevent keyboard blur
   const [currencyDraft, setCurrencyDraft] = useState(settings.currency ?? '₹');
   const [gasWeightDraft, setGasWeightDraft] = useState(settings.gasWeight !== undefined ? String(settings.gasWeight) : '14.2');
+  const [reportTitleDraft, setReportTitleDraft] = useState(settings.reportTitle ?? 'Lotus Residency CHS Milk Bill Report');
+  const [reportAddressDraft, setReportAddressDraft] = useState(settings.reportAddress ?? '1904 / A-WING');
+  const [vendorPhoneDraft, setVendorPhoneDraft] = useState(settings.vendorPhone ?? '');
+  const [upiIdDraft, setUpiIdDraft] = useState(settings.upiId ?? '');
+  const [isPaidHistoryOpen, setIsPaidHistoryOpen] = useState(false);
+  const [isSnapshotsOpen, setIsSnapshotsOpen] = useState(false);
+  const [snapshots, setSnapshots] = useState([]);
+  const [snapshotBusy, setSnapshotBusy] = useState(false);
 
   useEffect(() => {
     setCurrencyDraft(settings.currency ?? '₹');
@@ -38,7 +49,40 @@ function SettingsView({ settings, updateSettings, db }) {
     setGasWeightDraft(settings.gasWeight !== undefined ? String(settings.gasWeight) : '14.2');
   }, [settings.gasWeight]);
 
-  const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
+  useEffect(() => {
+    setReportTitleDraft(settings.reportTitle ?? 'Lotus Residency CHS Milk Bill Report');
+  }, [settings.reportTitle]);
+
+  useEffect(() => {
+    setReportAddressDraft(settings.reportAddress ?? '1904 / A-WING');
+  }, [settings.reportAddress]);
+
+  useEffect(() => {
+    setVendorPhoneDraft(settings.vendorPhone ?? '');
+  }, [settings.vendorPhone]);
+
+  useEffect(() => {
+    setUpiIdDraft(settings.upiId ?? '');
+  }, [settings.upiId]);
+
+  const loadSnapshots = async () => {
+    const list = await db.listSnapshots();
+    setSnapshots(list || []);
+  };
+
+  useEffect(() => {
+    loadSnapshots();
+  }, []);
+
+  const paidMonthsList = useMemo(() => {
+    const map = settings.paidMonths && typeof settings.paidMonths === 'object' ? settings.paidMonths : {};
+    return Object.entries(map)
+      .filter(([, val]) => val && val.paid === true)
+      .sort(([a], [b]) => b.localeCompare(a))
+      .map(([monthKey, val]) => ({ monthKey, paidOn: val.paidOn }));
+  }, [settings.paidMonths]);
+
+  const todayStr = useMemo(() => toLocalDateStr(), []);
   const currentActiveRate = useMemo(() => getEffectiveMilkPrice(todayStr, settings), [todayStr, settings]);
   const currentActiveQty = useMemo(() => getEffectiveMilkQty(todayStr, settings), [todayStr, settings]);
 
@@ -73,13 +117,14 @@ function SettingsView({ settings, updateSettings, db }) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `trackit-pro-backup-${new Date().toISOString().split('T')[0]}.json`;
+      a.download = `trackit-pro-backup-${toLocalDateStr()}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      alert('Data exported successfully!');
+      URL.revokeObjectURL(url);
+      showToast('Backup exported successfully!', 'success');
     } catch (e) {
-      alert('Export failed.');
+      showToast('Export failed.', 'error');
     }
   };
 
@@ -91,11 +136,11 @@ function SettingsView({ settings, updateSettings, db }) {
       try {
         const data = JSON.parse(event.target.result);
         await db.restoreBackup(data);
-        alert('Data imported and synced to cloud successfully! App will reload.');
-        window.location.reload();
+        showToast('Backup restored! Reloading…', 'success');
+        setTimeout(() => window.location.reload(), 600);
       } catch (err) {
         console.error("Import error", err);
-        alert('Invalid backup file.');
+        showToast('Invalid backup file.', 'error');
       }
     };
     reader.readAsText(file);
@@ -114,6 +159,89 @@ function SettingsView({ settings, updateSettings, db }) {
     } else {
       setGasWeightDraft(String(settings.gasWeight ?? 14.2));
     }
+  };
+
+  const commitReportTitle = () => {
+    const cleaned = reportTitleDraft.trim() || 'Lotus Residency CHS Milk Bill Report';
+    setReportTitleDraft(cleaned);
+    if (cleaned !== (settings.reportTitle ?? 'Lotus Residency CHS Milk Bill Report')) {
+      updateSettings({ reportTitle: cleaned });
+      showToast('Report title saved.', 'success');
+    }
+  };
+
+  const commitReportAddress = () => {
+    const cleaned = reportAddressDraft.trim() || '1904 / A-WING';
+    setReportAddressDraft(cleaned);
+    if (cleaned !== (settings.reportAddress ?? '1904 / A-WING')) {
+      updateSettings({ reportAddress: cleaned });
+      showToast('Report address saved.', 'success');
+    }
+  };
+
+  const commitVendorPhone = () => {
+    const cleaned = vendorPhoneDraft.trim();
+    setVendorPhoneDraft(cleaned);
+    if (cleaned !== (settings.vendorPhone ?? '')) {
+      updateSettings({ vendorPhone: cleaned });
+      showToast(cleaned ? 'Vendor WhatsApp number saved.' : 'Vendor number cleared.', 'success');
+    }
+  };
+
+  const commitUpiId = () => {
+    const cleaned = upiIdDraft.trim();
+    setUpiIdDraft(cleaned);
+    if (cleaned !== (settings.upiId ?? '')) {
+      updateSettings({ upiId: cleaned });
+      showToast(cleaned ? 'UPI / payment note saved.' : 'UPI ID cleared.', 'success');
+    }
+  };
+
+  const handleCreateSnapshot = async () => {
+    if (snapshotBusy) return;
+    triggerHaptic(10);
+    setSnapshotBusy(true);
+    try {
+      await db.createSnapshot();
+      await loadSnapshots();
+      showToast('Local snapshot saved!', 'success');
+    } catch {
+      showToast('Could not save snapshot.', 'error');
+    } finally {
+      setSnapshotBusy(false);
+    }
+  };
+
+  const handleRestoreSnapshot = async (snap) => {
+    const msg = `Restore "${snap.label}" (${snap.counts?.milk ?? 0} milk, ${snap.counts?.gas ?? 0} gas records)? Current data will be replaced.`;
+    if (!window.confirm(msg)) return;
+    triggerHaptic(15);
+    setSnapshotBusy(true);
+    try {
+      await db.restoreSnapshot(snap.id);
+      showToast('Snapshot restored! Reloading…', 'success');
+      setTimeout(() => window.location.reload(), 600);
+    } catch {
+      showToast('Failed to restore snapshot.', 'error');
+      setSnapshotBusy(false);
+    }
+  };
+
+  const handleDeleteSnapshot = async (id) => {
+    await db.deleteSnapshot(id);
+    await loadSnapshots();
+    showToast('Snapshot removed.', 'info');
+  };
+
+  const handleUnmarkPaidMonth = async (monthKey) => {
+    const prevPaid = settings.paidMonths && typeof settings.paidMonths === 'object' ? settings.paidMonths : {};
+    await updateSettings({
+      paidMonths: {
+        ...prevPaid,
+        [monthKey]: { paid: false, updatedAt: Date.now() },
+      },
+    });
+    showToast(`${formatMonthLabel(monthKey)} marked as unpaid.`, 'info');
   };
 
   // Price Schedule Management
@@ -155,11 +283,11 @@ function SettingsView({ settings, updateSettings, db }) {
   const handleSavePriceRule = async () => {
     const priceNum = parseFloat(priceForm.price);
     if (isNaN(priceNum) || priceNum <= 0) {
-      alert('Please enter a valid price per liter.');
+      showToast('Please enter a valid price per liter.', 'warning');
       return;
     }
     if (!priceForm.fromDate) {
-      alert('Please select an effective from date.');
+      showToast('Please select an effective from date.', 'warning');
       return;
     }
 
@@ -193,7 +321,11 @@ function SettingsView({ settings, updateSettings, db }) {
 
     // SAFEGUARD: Only reconcile active entries on or after priceForm.fromDate using fresh settings
     const count = await reconcileMilkPriceFromDate(priceForm.fromDate, priceNum, saved);
-    alert(`Price rate of ${saved.currency || '₹'}${priceNum}/L saved! Updated ${count} milk ${count === 1 ? 'entry' : 'entries'} on or after ${formatDateDisplay(priceForm.fromDate)}. All earlier entries remain untouched.`);
+    showToast(
+      `Saved ${saved.currency || '₹'}${priceNum}/L · Updated ${count} ${count === 1 ? 'entry' : 'entries'} from ${formatDateDisplay(priceForm.fromDate)}.`,
+      'success',
+      4000
+    );
   };
 
   const handleDeletePriceRule = async (id) => {
@@ -203,7 +335,7 @@ function SettingsView({ settings, updateSettings, db }) {
     const updatedHistory = currentHistory.filter(r => r.id !== id);
     const updatedSettings = { ...currentSettings, milkPriceHistory: updatedHistory };
     await updateSettings(updatedSettings);
-    alert('Price rate removed from schedule.');
+    showToast('Price rate removed from schedule.', 'info');
   };
 
   // Quantity Schedule Management
@@ -245,11 +377,11 @@ function SettingsView({ settings, updateSettings, db }) {
   const handleSaveQtyRule = async () => {
     const qtyNum = parseFloat(qtyForm.qty);
     if (isNaN(qtyNum) || qtyNum <= 0) {
-      alert('Please enter a valid quantity in liters.');
+      showToast('Please enter a valid quantity in liters.', 'warning');
       return;
     }
     if (!qtyForm.fromDate) {
-      alert('Please select an effective from date.');
+      showToast('Please select an effective from date.', 'warning');
       return;
     }
 
@@ -283,7 +415,11 @@ function SettingsView({ settings, updateSettings, db }) {
 
     // SAFEGUARD: Only reconcile active entries on or after qtyForm.fromDate using fresh settings
     const count = await reconcileMilkQtyFromDate(qtyForm.fromDate, qtyNum, saved);
-    alert(`Daily quantity of ${qtyNum}L saved! Updated ${count} milk ${count === 1 ? 'entry' : 'entries'} on or after ${formatDateDisplay(qtyForm.fromDate)}. All earlier entries remain untouched.`);
+    showToast(
+      `Saved ${qtyNum}L/day · Updated ${count} ${count === 1 ? 'entry' : 'entries'} from ${formatDateDisplay(qtyForm.fromDate)}.`,
+      'success',
+      4000
+    );
   };
 
   const handleDeleteQtyRule = async (id) => {
@@ -293,16 +429,10 @@ function SettingsView({ settings, updateSettings, db }) {
     const updatedHistory = currentHistory.filter(r => r.id !== id);
     const updatedSettings = { ...currentSettings, milkQtyHistory: updatedHistory };
     await updateSettings(updatedSettings);
-    alert('Quantity rule removed from schedule.');
+    showToast('Quantity rule removed from schedule.', 'info');
   };
 
-  const formatDateDisplay = (dateStr) => {
-    if (!dateStr) return '';
-    const [y, m, d] = dateStr.split('-');
-    if (!y || !m || !d) return dateStr;
-    const date = new Date(Number(y), Number(m) - 1, Number(d));
-    return date.toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' });
-  };
+  const formatDateDisplay = (dateStr) => formatMediumDate(dateStr);
 
   return (
     <div>
@@ -571,6 +701,146 @@ function SettingsView({ settings, updateSettings, db }) {
           </GlassCard>
         </section>
 
+        {/* ── Bill Report & Payment History ─── */}
+        <section>
+          <p className="text-[12px] font-semibold uppercase tracking-wider pl-4 mb-2" style={{ color: 'var(--label-tertiary)' }}>
+            Bill Report &amp; Payments
+          </p>
+          <GlassCard>
+            <div className="px-4 py-3" style={{ borderBottom: '0.5px solid var(--separator)' }}>
+              <label className="text-[12px] font-medium block mb-1" style={{ color: 'var(--label-secondary)' }}>
+                Report Title
+              </label>
+              <input
+                type="text"
+                value={reportTitleDraft}
+                onChange={(e) => setReportTitleDraft(e.target.value)}
+                onBlur={commitReportTitle}
+                onKeyDown={(e) => e.key === 'Enter' && commitReportTitle()}
+                placeholder="e.g. Lotus Residency CHS Milk Bill Report"
+                className="m3-input text-[14px] py-2"
+              />
+            </div>
+            <div className="px-4 py-3" style={{ borderBottom: '0.5px solid var(--separator)' }}>
+              <label className="text-[12px] font-medium block mb-1" style={{ color: 'var(--label-secondary)' }}>
+                Address / Flat No.
+              </label>
+              <input
+                type="text"
+                value={reportAddressDraft}
+                onChange={(e) => setReportAddressDraft(e.target.value)}
+                onBlur={commitReportAddress}
+                onKeyDown={(e) => e.key === 'Enter' && commitReportAddress()}
+                placeholder="e.g. 1904 / A-WING"
+                className="m3-input text-[14px] py-2"
+              />
+            </div>
+            <div className="px-4 py-3" style={{ borderBottom: '0.5px solid var(--separator)' }}>
+              <label className="text-[12px] font-medium block mb-1" style={{ color: 'var(--label-secondary)' }}>
+                Vendor WhatsApp Number <span className="font-normal" style={{ color: 'var(--label-tertiary)' }}>(optional)</span>
+              </label>
+              <input
+                type="tel"
+                value={vendorPhoneDraft}
+                onChange={(e) => setVendorPhoneDraft(e.target.value)}
+                onBlur={commitVendorPhone}
+                onKeyDown={(e) => e.key === 'Enter' && commitVendorPhone()}
+                placeholder="e.g. 919876543210"
+                className="m3-input text-[14px] py-2"
+              />
+              <p className="text-[11px] mt-1" style={{ color: 'var(--label-tertiary)' }}>
+                Include country code. Opens WhatsApp chat directly to your milk vendor.
+              </p>
+            </div>
+            <div className="px-4 py-3" style={{ borderBottom: '0.5px solid var(--separator)' }}>
+              <label className="text-[12px] font-medium block mb-1" style={{ color: 'var(--label-secondary)' }}>
+                UPI ID / Payment Note <span className="font-normal" style={{ color: 'var(--label-tertiary)' }}>(optional)</span>
+              </label>
+              <input
+                type="text"
+                value={upiIdDraft}
+                onChange={(e) => setUpiIdDraft(e.target.value)}
+                onBlur={commitUpiId}
+                onKeyDown={(e) => e.key === 'Enter' && commitUpiId()}
+                placeholder="e.g. vikram@upi"
+                className="m3-input text-[14px] py-2"
+              />
+              <p className="text-[11px] mt-1" style={{ color: 'var(--label-tertiary)' }}>
+                Included automatically in your WhatsApp report and printable PDF receipt.
+              </p>
+            </div>
+
+            {/* Collapsible Paid Months History (compact, bounded scroll) */}
+            <button
+              onClick={() => setIsPaidHistoryOpen((prev) => !prev)}
+              className="w-full flex items-center justify-between py-3.5 px-4 cursor-pointer"
+              aria-expanded={isPaidHistoryOpen}
+            >
+              <span className="flex items-center gap-2 text-[15px]" style={{ color: 'var(--label-primary)' }}>
+                <CheckCircle2 size={17} style={{ color: 'var(--green)' }} />
+                Paid Months
+              </span>
+              <span className="flex items-center gap-2">
+                <span
+                  className="text-[11px] font-semibold px-2 py-0.5 rounded-full tabular-nums"
+                  style={{
+                    background: paidMonthsList.length > 0 ? 'var(--green-light)' : 'var(--fill-tertiary)',
+                    color: paidMonthsList.length > 0 ? 'var(--green)' : 'var(--label-secondary)',
+                  }}
+                >
+                  {paidMonthsList.length} paid
+                </span>
+                {isPaidHistoryOpen ? (
+                  <ChevronDown size={16} style={{ color: 'var(--label-tertiary)' }} />
+                ) : (
+                  <ChevronRight size={16} style={{ color: 'var(--label-tertiary)' }} />
+                )}
+              </span>
+            </button>
+
+            {isPaidHistoryOpen && (
+              <div
+                className="px-4 pb-3 pt-1 max-h-56 overflow-y-auto custom-scrollbar"
+                style={{ borderTop: '0.5px solid var(--separator)' }}
+              >
+                {paidMonthsList.length === 0 ? (
+                  <p className="text-[13px] py-3 text-center" style={{ color: 'var(--label-secondary)' }}>
+                    No months marked as paid yet. Tap "Mark Paid" on the Milk tab.
+                  </p>
+                ) : (
+                  paidMonthsList.map((item, idx) => (
+                    <div
+                      key={item.monthKey}
+                      className="flex items-center justify-between py-2.5"
+                      style={{
+                        borderBottom: idx === paidMonthsList.length - 1 ? 'none' : '0.5px solid var(--separator)',
+                      }}
+                    >
+                      <div>
+                        <p className="text-[14px] font-medium" style={{ color: 'var(--label-primary)' }}>
+                          {formatMonthLabel(item.monthKey)}
+                        </p>
+                        {item.paidOn && (
+                          <p className="text-[11px]" style={{ color: 'var(--label-secondary)' }}>
+                            Paid on {formatShortDate(item.paidOn)}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        onClick={() => handleUnmarkPaidMonth(item.monthKey)}
+                        className="text-[11px] font-semibold px-2.5 py-1 rounded-full"
+                        style={{ background: 'var(--red-light)', color: 'var(--red)' }}
+                      >
+                        Unmark
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </GlassCard>
+        </section>
+
         {/* ── Data & Storage ─────────────── */}
         <section>
           <p className="text-[12px] font-semibold uppercase tracking-wider pl-4 mb-2" style={{ color: 'var(--label-tertiary)' }}>
@@ -604,10 +874,106 @@ function SettingsView({ settings, updateSettings, db }) {
                 <ChevronRight size={16} style={{ color: 'var(--label-tertiary)' }} />
               </div>
             </div>
+            {/* Collapsible Rolling Local Auto-Snapshots (last 3 in IndexedDB) */}
+            <button
+              onClick={() => {
+                triggerHaptic(6);
+                setIsSnapshotsOpen((prev) => !prev);
+                loadSnapshots();
+              }}
+              className="w-full flex items-center justify-between py-3.5 px-4 cursor-pointer"
+              style={{ borderBottom: '0.5px solid var(--separator)' }}
+              aria-expanded={isSnapshotsOpen}
+            >
+              <span className="flex items-center gap-3 text-[15px]" style={{ color: 'var(--label-primary)' }}>
+                <History size={18} style={{ color: 'var(--green)' }} /> Local Auto-Snapshots
+              </span>
+              <span className="flex items-center gap-2">
+                <span
+                  className="text-[11px] font-semibold px-2 py-0.5 rounded-full tabular-nums"
+                  style={{ background: 'var(--fill-tertiary)', color: 'var(--label-secondary)' }}
+                >
+                  {snapshots.length}/3
+                </span>
+                {isSnapshotsOpen ? (
+                  <ChevronDown size={16} style={{ color: 'var(--label-tertiary)' }} />
+                ) : (
+                  <ChevronRight size={16} style={{ color: 'var(--label-tertiary)' }} />
+                )}
+              </span>
+            </button>
+
+            {isSnapshotsOpen && (
+              <div
+                className="px-4 py-3 space-y-2.5"
+                style={{ borderBottom: '0.5px solid var(--separator)', background: 'var(--fill-quaternary)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px]" style={{ color: 'var(--label-secondary)' }}>
+                    Last 3 local rollback points (stored only on this device).
+                  </p>
+                  <button
+                    onClick={handleCreateSnapshot}
+                    disabled={snapshotBusy}
+                    className="px-2.5 py-1 rounded-full text-[11px] font-semibold text-white flex-shrink-0"
+                    style={{ background: 'var(--green)', opacity: snapshotBusy ? 0.6 : 1 }}
+                  >
+                    Save Now
+                  </button>
+                </div>
+
+                {snapshots.length === 0 ? (
+                  <p className="text-[12px] py-2 text-center" style={{ color: 'var(--label-tertiary)' }}>
+                    No local snapshots yet. An auto-snapshot is saved monthly once data exists.
+                  </p>
+                ) : (
+                  snapshots.map((snap) => (
+                    <div
+                      key={snap.id}
+                      className="flex items-center justify-between gap-2 p-2.5 rounded-xl"
+                      style={{ background: 'var(--surface)', border: '0.5px solid var(--separator)' }}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-[13px] font-semibold truncate" style={{ color: 'var(--label-primary)' }}>
+                          {snap.label}
+                        </p>
+                        <p className="text-[11px]" style={{ color: 'var(--label-secondary)' }}>
+                          {snap.counts?.milk ?? 0} milk · {snap.counts?.gas ?? 0} gas · {formatRelativeTime(snap.createdAt)}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                        <button
+                          onClick={() => handleRestoreSnapshot(snap)}
+                          disabled={snapshotBusy}
+                          className="px-2.5 py-1 rounded-lg inline-flex items-center gap-1 text-[11px] font-semibold"
+                          style={{ background: 'var(--accent-light)', color: 'var(--accent)' }}
+                        >
+                          <RotateCcw size={11} />
+                          Restore
+                        </button>
+                        <button
+                          onClick={() => handleDeleteSnapshot(snap.id)}
+                          disabled={snapshotBusy}
+                          className="p-1.5 rounded-lg"
+                          style={{ color: 'var(--red)' }}
+                          aria-label="Delete snapshot"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
             <button 
               onClick={async () => {
-                if (window.confirm('Are you sure you want to delete ALL data? This action cannot be undone.')) {
-                  await db.clearAll(); 
+                const msg = user
+                  ? 'Are you sure you want to delete ALL data from this device AND your synced Google cloud account? This cannot be undone.'
+                  : 'Are you sure you want to delete ALL local data? This action cannot be undone.';
+                if (window.confirm(msg)) {
+                  await db.clearAll(true);
                   window.location.reload();
                 }
               }} 

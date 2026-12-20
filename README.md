@@ -26,35 +26,42 @@ Add it to your iPhone Home Screen via Safari (**Share → Add to Home Screen**) 
 * **Docked iOS Tab Bar**: Full-width bottom navigation accounting for `env(safe-area-inset-bottom)` and minimum 44×44px touch targets.
 * **Flawless Dark Mode**: Context-aware color tokens (`--bg`, `--surface`, `--label-primary`, `--separator`) provide a high-contrast experience without neon oversaturation.
 
-### 🏠 Home Dashboard
-* **Monthly Spending Breakdown**: Clean, scannable overview displaying total monthly spend itemized into Milk and Gas with category badges.
-* **Gas Cylinder Longevity Card**: Real-time forecast estimating remaining days and projected empty date based on your historical cylinder consumption logs.
-* **Milk Delivery Summary**: Monthly volume tracking (Liters delivered) and total expense.
+### 🏠 Home Dashboard (Today's Action Cockpit)
+* **One-Tap Today's Milk Card**: Log today's scheduled delivery instantly (**Delivered** / **Pause**), fill earlier unmarked days in one tap, or jump straight to edit.
+* **Monthly Spending Breakdown**: Scannable overview displaying total monthly spend itemized into Milk and Gas with a **month-over-month comparison badge** (e.g. `↑ +₹120 vs Nov`).
+* **Gas Cylinder Longevity Card**: Real-time forecast estimating remaining days, projected empty date, and **Est. cost/day** based on your historical cylinder lifespan, plus an amber **Low Gas** alert when ≤ 5 days remain.
+* **Milk Delivery Summary**: Monthly liters, total spend, MoM delta, and **projected end-of-month milk bill**.
+* **6M / 12M Spend Trend Chart**: Interactive stacked bar chart comparing monthly Milk and Gas spending over the last 6 or 12 months — tap any bar for exact breakdowns.
 
 ### 🥛 Milk Tracker
-* **Interactive Calendar Grid**: At-a-glance view of daily milk deliveries with color-coded status (green for delivered, orange for paused, and blue accent ring for today).
-* **Delivery Progress**: Visual indicator tracking days delivered in the month (e.g., `2 of 30 days`) with a blue progress bar that fills up over the month.
+* **Interactive Calendar Grid**: At-a-glance view of daily milk deliveries with color-coded status (green for delivered, orange for paused, blue accent ring for today, and a subtle orange corner dot for **custom qty/rate anomaly days**).
+* **One-Tap "Log Today" & Smart Backfill**: Automatically fills today and every unmarked day since your last logged entry this month using each date's effective scheduled quantity and rate (skipping existing/paused days).
+* **Delivery Progress & MoM Pill**: Visual progress bar (`X of 30 days`) plus a month-over-month delta badge (`+1.5L vs Nov`).
 * **Bulk Pause & Quick Pause**: Select multiple dates to mark vacations or holidays in one tap, or right-click / long-press any date to toggle pause immediately.
-* **One-Tap WhatsApp Share**: Instantly generates an itemized milk bill report (including Society address, daily breakdown, paused dates, and total amount due) and opens it directly in WhatsApp.
-* **Native System Share**: Compatible with iOS Share Sheet, AirDrop, Messages, or clipboard copy.
-* **Swipe Gestures**: Swipe left to delete with confirmation or swipe right to edit any logged entry.
+* **Bill Payment Status**: Compact **Mark Paid / Paid** pill for the current month that carries into your bill reports and receipts.
+* **One-Tap WhatsApp Share**: Generates an itemized milk bill report (using your custom title, address, payment status, daily breakdown, paused dates, total, and optional UPI ID) and opens directly to your vendor's WhatsApp chat when a vendor number is configured.
+* **Printable / PDF Monthly Receipt**: Clean light-mode receipt view tailored for Safari Print / Save as PDF.
+* **Native System Share & Swipe Gestures**: Compatible with iOS Share Sheet / AirDrop / clipboard copy, plus swipe left to delete or swipe right to edit any logged entry.
 
-### ⛽ Gas Cylinder Management
-* **Cylinder Lifecycle Tracking**: Record installation date, empty/replacement date, refill amount, cylinder weight (kg), and vendor notes.
-* **Automatic Usage Metrics**: Accurately computes active usage duration (in days) per cylinder, including cross-month spans.
+### ⛽ Gas Tracker
+* **Cylinder Lifecycle Tracking**: Record installation date, empty/replacement date, refill amount, cylinder weight (kg), and vendor notes with date validation.
+* **Accurate Cost Metrics**: Shows **actual Cost/Day** for completed cylinders, **Est. Cost/Day** (based on average lifespan) for active cylinders so day-0 entries never distort daily cost, and **Cost/KG** in cylinder details.
+* **Summary Averages & Low-Gas Alert**: Displays average lifespan and average cost/day across completed cylinders, plus an amber banner when the active cylinder has ≤ 5 estimated days left.
 * **Cylinder History**: Grouped inset cards with "Active" status badges, quick-view modal sheets, and swipe-to-manage actions.
 
 ### ⚙️ Settings & Schedule Automation
-* **Rate Change Schedule**: Define future or past milk price changes (e.g. ₹84 to ₹90/L effective from Sept 1). Entries on or after the effective date automatically update with safety safeguards preserving earlier historical records.
-* **Quantity Change Schedule**: Schedule daily quantity adjustments (e.g. 1.5L to 1L effective from Sept 30) with selective date reconciliation.
-* **Gas Defaults**: Set your default cylinder refill weight (default 14.2 kg).
-* **Currency & Appearance**: Customize currency symbol (₹, $, €, etc.) and toggle between Light and Dark themes.
+* **Rate & Quantity Schedules**: Define past or future milk price/quantity changes with effective dates; reconciliation strictly updates active entries on or after the effective date while leaving earlier records untouched.
+* **Bill Report & Payment Details**: Customize **Report Title**, **Address / Flat No.**, optional **Vendor WhatsApp Number**, and optional **UPI ID / Payment Note**. Includes a **collapsible `Paid Months` history** with bounded scroll and 1-tap unmark.
+* **Gas Defaults**: Set your default cylinder refill weight (default `14.2 kg`).
+* **Currency & Appearance**: Customize currency symbol (`₹`, `$`, `€`, etc.) and toggle between Light and Dark themes.
+* **Rolling Local Auto-Snapshots**: Automatically keeps the last 3 monthly snapshots locally in IndexedDB (never synced to Firestore) with manual **Save Now** and 1-tap **Restore** inside a collapsible section.
 
-### ☁️ Cloud Sync & Data Safeguards
-* **Google Authentication**: Single-tap sign-in to securely link your data to your Google account.
-* **Real-Time Bi-Directional Sync**: Background sync with Firebase Cloud Firestore using Last-Write-Wins and union-merge rule preservation.
-* **100% Offline Support**: Full CRUD capability powered by local browser IndexedDB; seamlessly syncs when your connection is restored.
-* **JSON Backup & Restore**: One-tap manual export of all records (`settings`, `milk`, `gas`) as a JSON file, with immediate restore and re-sync support.
+### ☁️ Cloud Sync, Native Polish & Data Safeguards
+* **Google Authentication & Bi-Directional Sync**: Single-tap Google sign-in with Cloud Firestore Last-Write-Wins merging, union-merged rule histories, and conflict-free timestamped `paidMonths` merging.
+* **Live Sync Status & Offline Mode**: Subtle header avatar dot / spinning sync indicator, **Offline** pill, **Last synced** relative timestamp in the Account & Sync sheet, and automatic sync on reconnect.
+* **Pull-to-Refresh, Toasts & Haptics**: Pull down on Home or Settings to trigger cloud sync; non-blocking iOS-style toast notifications replace browser alerts; subtle haptic feedback on supported mobile devices.
+* **PWA App Shortcuts**: W3C manifest shortcuts for quick access to *Log Today's Milk* and *Check Gas Status* (supported on Android/desktop browsers).
+* **100% Offline Support & JSON Backup**: Full CRUD powered by local IndexedDB (safe local-time date handling across timezones), manual JSON export/restore, and cloud-aware Delete All Data.
 
 ---
 
